@@ -60,6 +60,28 @@ button {
 }
 button.secondary { background: #e7edf9; color: #27498f; }
 .hint { color: var(--muted); margin: 0.35rem 0; font-size: 0.9rem; }
+.status {
+  margin-top: 0.2rem;
+  padding: 0.45rem 0.55rem;
+  border-left: 3px solid #8aa0c9;
+  background: #f4f7fc;
+  border-radius: 4px;
+}
+.status[data-level="success"] {
+  color: #145f36;
+  border-left-color: #2ca160;
+  background: #edf8f1;
+}
+.status[data-level="warning"] {
+  color: #915f00;
+  border-left-color: #d59c1a;
+  background: #fff8e9;
+}
+.status[data-level="error"] {
+  color: #8b1e26;
+  border-left-color: #d94954;
+  background: #fdf0f2;
+}
 .table-wrap { overflow-x: auto; }
 table {
   width: 100%;
