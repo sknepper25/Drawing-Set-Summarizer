@@ -23,7 +23,8 @@
         <label for="pdfFiles">Drawing PDFs</label>
         <input id="pdfFiles" type="file" multiple accept="application/pdf" />
       </div>
-      <p class="hint">This draft does not parse PDFs yet. Use the demo data button or add lines manually.</p>
+      <p class="hint">PDF import supports text-based rows like: <code>P-101, A, A36, 120, 80, 10, 2</code>.</p>
+      <p id="importStatus" class="hint status"></p>
       <div class="actions">
         <button id="loadDemoBtn">Load Demo Extraction</button>
         <button id="clearBtn" class="secondary">Clear</button>

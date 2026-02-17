@@ -17,6 +17,8 @@ const ui = {
   allowanceT: document.getElementById('allowanceT'),
   confidenceThreshold: document.getElementById('confidenceThreshold'),
   jobId: document.getElementById('jobId'),
+  pdfFiles: document.getElementById('pdfFiles'),
+  importStatus: document.getElementById('importStatus'),
 };
 
 const mmPerInch = 25.4;
@@ -113,7 +115,7 @@ function buildBom() {
 
 function renderTable(element, columns, rows) {
   if (!rows.length) {
-    element.innerHTML = `<tr><td class="empty">No rows yet.</td></tr>`;
+    element.innerHTML = '<tr><td class="empty">No rows yet.</td></tr>';
     return;
   }
 
@@ -172,6 +174,193 @@ function refresh() {
   render();
 }
 
+function setImportStatus(message, level = 'info') {
+  ui.importStatus.textContent = message;
+  ui.importStatus.dataset.level = level;
+}
+
+function normalizeToken(token) {
+  return token.replace(/\s+/g, ' ').trim();
+}
+
+function parseLineToOccurrence(line, sourceSheet) {
+  const sanitized = line.replace(/[|]/g, ',').replace(/\t/g, ',');
+  const tokens = sanitized.split(',').map(normalizeToken).filter(Boolean);
+
+  if (tokens.length >= 6) {
+    const partNumber = tokens[0];
+    const revision = tokens[1] || 'A';
+    const material = tokens[2] || 'A36';
+
+    const numericTokens = tokens
+      .map((token) => ({ value: Number(token) }))
+      .filter((token) => !Number.isNaN(token.value));
+
+    if (numericTokens.length >= 3) {
+      const [lengthToken, widthToken, thicknessToken] = numericTokens;
+      const maybeQty = numericTokens[3] ? Math.max(1, Math.trunc(numericTokens[3].value)) : 1;
+      const rawLine = line.toLowerCase();
+      const unit = rawLine.includes(' in') || rawLine.includes('inch') || rawLine.includes('in.') ? 'in' : 'mm';
+      const description = tokens.length > 6 ? tokens.slice(6).join(' ') : tokens[4] || '';
+
+      return {
+        partNumber,
+        revision,
+        material,
+        length: lengthToken.value,
+        width: widthToken.value,
+        thickness: thicknessToken.value,
+        qty: maybeQty,
+        unit,
+        sourceSheet,
+        confidence: 0.8,
+        description,
+      };
+    }
+  }
+
+  const compact = line.replace(/\s+/g, ' ').trim();
+  const match = compact.match(/^([A-Za-z0-9-_.]+)\s+([A-Za-z])\s+([A-Za-z0-9-_.]+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)(?:\s+(\d+))?/);
+
+  if (!match) return null;
+
+  return {
+    partNumber: match[1],
+    revision: match[2],
+    material: match[3],
+    length: Number(match[4]),
+    width: Number(match[5]),
+    thickness: Number(match[6]),
+    qty: Number(match[7] || 1),
+    unit: compact.toLowerCase().includes(' in') ? 'in' : 'mm',
+    sourceSheet,
+    confidence: 0.75,
+    description: '',
+  };
+}
+
+function decodePdfLiteralString(value) {
+  return value
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\\(/g, '(')
+    .replace(/\\\)/g, ')')
+    .replace(/\\\\/g, '\\');
+}
+
+async function inflateIfNeeded(streamBytes, contextText) {
+  if (!contextText.includes('/FlateDecode')) return null;
+  if (typeof DecompressionStream === 'undefined') return null;
+
+  try {
+    const stream = new Blob([streamBytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+    const decompressed = await new Response(stream).arrayBuffer();
+    return new TextDecoder('latin1').decode(new Uint8Array(decompressed));
+  } catch {
+    return null;
+  }
+}
+
+function parsePdfContentText(content) {
+  const lines = [];
+  const btBlocks = content.match(/BT[\s\S]*?ET/g) || [];
+
+  btBlocks.forEach((block) => {
+    const directPieces = [...block.matchAll(/\((?:\\.|[^\\)])*\)\s*Tj/g)]
+      .map((m) => m[0].replace(/\s*Tj$/, '').trim().slice(1, -1))
+      .map(decodePdfLiteralString)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    lines.push(...directPieces);
+
+    const tjArrayMatches = [...block.matchAll(/\[(.*?)\]\s*TJ/g)];
+    tjArrayMatches.forEach((arrMatch) => {
+      const parts = [...arrMatch[1].matchAll(/\((?:\\.|[^\\)])*\)/g)]
+        .map((m) => decodePdfLiteralString(m[0].slice(1, -1)));
+      const row = parts.join(' ').replace(/\s+/g, ' ').trim();
+      if (row) lines.push(row);
+    });
+  });
+
+  return lines;
+}
+
+async function extractPdfText(file) {
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const ascii = new TextDecoder('latin1').decode(bytes);
+  const streamMatches = [...ascii.matchAll(/stream\r?\n([\s\S]*?)endstream/g)];
+  const lines = [];
+
+  for (const [streamIndex, match] of streamMatches.entries()) {
+    const bodyText = match[1];
+    const streamStart = (match.index || 0) + match[0].indexOf(bodyText);
+    const streamEnd = streamStart + bodyText.length;
+    const streamBytes = bytes.slice(streamStart, streamEnd);
+
+    const contextStart = Math.max(0, (match.index || 0) - 200);
+    const contextText = ascii.slice(contextStart, (match.index || 0) + 40);
+
+    const candidates = [bodyText];
+    const inflated = await inflateIfNeeded(streamBytes, contextText);
+    if (inflated) candidates.push(inflated);
+
+    candidates.forEach((candidateText) => {
+      parsePdfContentText(candidateText).forEach((line) => {
+        lines.push({ line, sourceSheet: `${file.name}:S${streamIndex + 1}` });
+      });
+    });
+  }
+
+  if (!lines.length) {
+    throw new Error('Unable to read text from this PDF. Use text-based PDFs (not scanned images) or add rows manually.');
+  }
+
+  return lines;
+}
+
+async function importPdfFiles(files) {
+  if (!files.length) {
+    setImportStatus('No PDF selected.', 'info');
+    return;
+  }
+
+  setImportStatus('Importing PDF(s)...', 'info');
+
+  let extracted = 0;
+  let skipped = 0;
+
+  for (const file of files) {
+    try {
+      const lines = await extractPdfText(file);
+      lines.forEach(({ line, sourceSheet }) => {
+        const parsed = parseLineToOccurrence(line, sourceSheet);
+        if (parsed) {
+          addOccurrence(parsed);
+          extracted += 1;
+        } else {
+          skipped += 1;
+        }
+      });
+    } catch (error) {
+      setImportStatus(`Failed importing ${file.name}: ${error.message}`, 'error');
+      refresh();
+      return;
+    }
+  }
+
+  refresh();
+
+  if (!extracted) {
+    setImportStatus('No structured part rows found in the selected PDF(s). Add rows manually or adjust source PDF formatting.', 'warning');
+    return;
+  }
+
+  setImportStatus(`Imported ${extracted} occurrence(s) from PDF. Skipped ${skipped} unrecognized line(s).`, 'success');
+}
+
 ui.form.addEventListener('submit', (e) => {
   e.preventDefault();
   const formData = new FormData(ui.form);
@@ -184,6 +373,12 @@ ui.form.addEventListener('submit', (e) => {
   refresh();
 });
 
+ui.pdfFiles.addEventListener('change', async (event) => {
+  const selectedFiles = [...event.target.files].filter((file) => file.type === 'application/pdf');
+  await importPdfFiles(selectedFiles);
+  ui.pdfFiles.value = '';
+});
+
 ui.loadDemoBtn.addEventListener('click', () => {
   state.occurrences = [];
   [
@@ -191,6 +386,7 @@ ui.loadDemoBtn.addEventListener('click', () => {
     { partNumber: 'P-101', revision: 'A', description: 'Mounting Plate', material: 'A36', length: 120, width: 80, thickness: 10, qty: 1, unit: 'mm', sourceSheet: 'SHT-2', confidence: 0.92 },
     { partNumber: 'P-222', revision: 'B', description: 'Clamp Arm', material: '4140', length: 8, width: 1.5, thickness: 0.75, qty: 4, unit: 'in', sourceSheet: 'SHT-3', confidence: 0.78 },
   ].forEach(addOccurrence);
+  setImportStatus('Loaded demo extraction data.', 'success');
   refresh();
 });
 
@@ -198,6 +394,7 @@ ui.rebuildBtn.addEventListener('click', refresh);
 
 ui.clearBtn.addEventListener('click', () => {
   state.occurrences = [];
+  setImportStatus('Cleared all occurrences.', 'info');
   refresh();
 });
 
@@ -234,6 +431,12 @@ ui.exportBtn.addEventListener('click', () => {
   link.download = `${ui.jobId.value || 'job'}-bom.csv`;
   link.click();
   URL.revokeObjectURL(link.href);
+  setImportStatus(`Exported ${rows.length} BOM row(s) to CSV.`, 'success');
 });
 
+[ui.allowanceL, ui.allowanceW, ui.allowanceT, ui.confidenceThreshold].forEach((input) => {
+  input.addEventListener('input', refresh);
+});
+
+setImportStatus('Ready. Upload PDF(s), load demo, or add rows manually.', 'info');
 refresh();
