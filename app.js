@@ -183,33 +183,59 @@ function normalizeToken(token) {
   return token.replace(/\s+/g, ' ').trim();
 }
 
+function parseNumericToken(token) {
+  const trimmed = normalizeToken(token);
+  if (!trimmed) return null;
+
+  if (/^-?\d+\s*\/\s*\d+$/.test(trimmed)) {
+    const [num, den] = trimmed.split('/').map((part) => Number(part.trim()));
+    if (!den) return null;
+    return num / den;
+  }
+
+  const normalized = trimmed.replace(/,/g, '');
+  const value = Number(normalized);
+  return Number.isNaN(value) ? null : value;
+}
+
+function pickPartNumberToken(tokens) {
+  return tokens.find((token) => /[A-Za-z]/.test(token) && /\d|-|_/.test(token)) || tokens.find((token) => /[A-Za-z]/.test(token));
+}
+
+function isLikelyRowNoise(tokens) {
+  const combined = tokens.join(' ').toLowerCase();
+  return /(title|sheet|drawn by|approved|scale|date|page|project|dwg)/.test(combined);
+}
+
 function parseLineToOccurrence(line, sourceSheet) {
   const sanitized = line.replace(/[|]/g, ',').replace(/\t/g, ',');
   const tokens = sanitized.split(',').map(normalizeToken).filter(Boolean);
+  const unit = /\b(in|inch|in\.)\b/i.test(line) ? 'in' : 'mm';
 
   if (tokens.length >= 6) {
-    const partNumber = tokens[0];
-    const revision = tokens[1] || 'A';
-    const material = tokens[2] || 'A36';
+    const partNumber = pickPartNumberToken(tokens) || tokens[0];
+    const revision = tokens.find((token) => /^[A-Z]$/i.test(token)) || 'A';
+    const material = tokens.find((token) => /[A-Za-z]/.test(token) && token !== partNumber && token !== revision) || 'A36';
 
     const numericTokens = tokens
-      .map((token) => ({ value: Number(token) }))
-      .filter((token) => !Number.isNaN(token.value));
+      .map((token) => ({ value: parseNumericToken(token), raw: token }))
+      .filter((token) => token.value !== null);
 
     if (numericTokens.length >= 3) {
-      const [lengthToken, widthToken, thicknessToken] = numericTokens;
-      const maybeQty = numericTokens[3] ? Math.max(1, Math.trunc(numericTokens[3].value)) : 1;
-      const rawLine = line.toLowerCase();
-      const unit = rawLine.includes(' in') || rawLine.includes('inch') || rawLine.includes('in.') ? 'in' : 'mm';
+      const dims = numericTokens.slice(-3);
+      const qtyToken = numericTokens.find((token, index) => index < numericTokens.length - 3 && Number.isInteger(token.value) && token.value > 0 && token.value < 1000);
+      const maybeQty = qtyToken ? Math.max(1, Math.trunc(qtyToken.value)) : 1;
       const description = tokens.length > 6 ? tokens.slice(6).join(' ') : tokens[4] || '';
+
+      if (isLikelyRowNoise(tokens)) return null;
 
       return {
         partNumber,
         revision,
         material,
-        length: lengthToken.value,
-        width: widthToken.value,
-        thickness: thicknessToken.value,
+        length: dims[0].value,
+        width: dims[1].value,
+        thickness: dims[2].value,
         qty: maybeQty,
         unit,
         sourceSheet,
@@ -222,21 +248,75 @@ function parseLineToOccurrence(line, sourceSheet) {
   const compact = line.replace(/\s+/g, ' ').trim();
   const match = compact.match(/^([A-Za-z0-9-_.]+)\s+([A-Za-z])\s+([A-Za-z0-9-_.]+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)(?:\s+(\d+))?/);
 
-  if (!match) return null;
+  if (match) {
+    return {
+      partNumber: match[1],
+      revision: match[2],
+      material: match[3],
+      length: Number(match[4]),
+      width: Number(match[5]),
+      thickness: Number(match[6]),
+      qty: Number(match[7] || 1),
+      unit: compact.toLowerCase().includes(' in') ? 'in' : 'mm',
+      sourceSheet,
+      confidence: 0.75,
+      description: '',
+    };
+  }
+
+  const whitespaceTokens = compact.split(/\s+/).map(normalizeToken).filter(Boolean);
+  if (whitespaceTokens.length < 4 || isLikelyRowNoise(whitespaceTokens)) return null;
+
+  const partNumber = pickPartNumberToken(whitespaceTokens);
+  if (!partNumber) return null;
+
+  const numericValues = whitespaceTokens
+    .map((token, idx) => ({ value: parseNumericToken(token), idx }))
+    .filter((entry) => entry.value !== null);
+
+  if (numericValues.length < 3) return null;
+  const dims = numericValues.slice(-3).map((entry) => entry.value);
+  const qtyCandidate = numericValues.find((entry, idx) => idx < numericValues.length - 3 && Number.isInteger(entry.value) && entry.value > 0 && entry.value < 1000);
+  const revision = whitespaceTokens.find((token) => /^[A-Z]$/i.test(token)) || 'A';
+  const material = whitespaceTokens.find((token) => token !== partNumber && token !== revision && /[A-Za-z]/.test(token)) || 'A36';
 
   return {
-    partNumber: match[1],
-    revision: match[2],
-    material: match[3],
-    length: Number(match[4]),
-    width: Number(match[5]),
-    thickness: Number(match[6]),
-    qty: Number(match[7] || 1),
-    unit: compact.toLowerCase().includes(' in') ? 'in' : 'mm',
+    partNumber,
+    revision,
+    material,
+    length: dims[0],
+    width: dims[1],
+    thickness: dims[2],
+    qty: qtyCandidate ? qtyCandidate.value : 1,
+    unit,
     sourceSheet,
-    confidence: 0.75,
+    confidence: 0.55,
     description: '',
   };
+}
+
+function buildCandidateRows(lines) {
+  const candidates = [];
+  const bySheet = new Map();
+
+  lines.forEach((entry) => {
+    candidates.push(entry);
+    if (!bySheet.has(entry.sourceSheet)) bySheet.set(entry.sourceSheet, []);
+    bySheet.get(entry.sourceSheet).push(entry.line);
+  });
+
+  bySheet.forEach((sheetLines, sourceSheet) => {
+    for (let i = 0; i < sheetLines.length; i += 1) {
+      for (let span = 2; span <= 5 && i + span <= sheetLines.length; span += 1) {
+        const merged = sheetLines.slice(i, i + span).join(' ').replace(/\s+/g, ' ').trim();
+        if (merged.length > 12) {
+          candidates.push({ line: merged, sourceSheet });
+        }
+      }
+    }
+  });
+
+  return candidates;
 }
 
 function decodePdfLiteralString(value) {
@@ -335,7 +415,12 @@ async function importPdfFiles(files) {
   for (const file of files) {
     try {
       const lines = await extractPdfText(file);
-      lines.forEach(({ line, sourceSheet }) => {
+      const seenRows = new Set();
+      buildCandidateRows(lines).forEach(({ line, sourceSheet }) => {
+        const rowKey = `${sourceSheet}|${line}`;
+        if (seenRows.has(rowKey)) return;
+        seenRows.add(rowKey);
+
         const parsed = parseLineToOccurrence(line, sourceSheet);
         if (parsed) {
           addOccurrence(parsed);
